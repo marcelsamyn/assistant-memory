@@ -8,12 +8,15 @@ import {
   MAX_EMAIL_REQUEST_HISTORY_PROMPT_CHARS,
   readRequestEvidence,
 } from "./email-request-matching";
+import { extractDocumentGraph } from "./ingestion/extract-document-graph";
 import { createSourceIngestionOperation } from "./ingestion/source-processing";
 import {
   invalidateSourceExtractionRevision,
   lockSourceEmailRequestThread,
 } from "./ingestion/source-revision";
 import { withSourceWriteFence } from "./partition-access";
+import { queryRecentChanges } from "./query/recent-changes";
+import { resolveCitations } from "./resolve-citations";
 import type {
   LlmOutputAlias,
   LlmOutputAttributeClaim,
@@ -52,8 +55,9 @@ import {
 
 // Queue transport is outside this extraction test. Never start a worker while
 // explicit commitment actions schedule their downstream maintenance jobs.
+const enqueue = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock("./queues", () => ({
-  batchQueue: { add: async () => undefined },
+  batchQueue: { add: enqueue },
 }));
 
 const embeddings = vi.hoisted(() => ({ inputs: [] as string[] }));
@@ -69,6 +73,7 @@ vi.mock("./embeddings", () => ({
 }));
 
 const ai = vi.hoisted(() => ({
+  emailFacts: [] as { sourceRef: string; excerpt: string }[],
   output: {
     nodes: [] as LlmOutputNode[],
     attributeClaims: [] as LlmOutputAttributeClaim[],
@@ -120,7 +125,7 @@ vi.mock("./ai", async (importOriginal) => ({
                 ? { thesis: "An email request.", spineConcepts: [] }
                 : audit.task === "commitment_presentation"
                   ? { excerpt: ai.presentationExcerpt, why: null }
-                  : extraction,
+                  : { ...extraction, emailFacts: ai.emailFacts },
           },
         },
       ],
@@ -165,7 +170,6 @@ describeWithDatabase("email request extraction with PostgreSQL", () => {
     setTestDatabase(database);
     setSkipEmbeddingPersistence(true);
     setSkipSemanticSearch(true);
-    setSkipJobEnqueue(true);
     extractGraph = (await import("./extract-graph")).extractGraph;
   }, 120_000);
 
@@ -180,9 +184,12 @@ describeWithDatabase("email request extraction with PostgreSQL", () => {
   });
 
   beforeEach(() => {
+    setSkipJobEnqueue(true);
+    enqueue.mockClear();
     setSkipEmbeddingPersistence(true);
     embeddings.inputs = [];
     ai.presentationExcerpt = null;
+    ai.emailFacts = [];
   });
 
   const baseContext: SourceContext = {
@@ -1365,6 +1372,163 @@ describeWithDatabase("email request extraction with PostgreSQL", () => {
       );
     expect(inserted).toHaveLength(1);
     expect(inserted[0]?.statement).toBe(valid);
+  });
+
+  it("keeps conditions and negations across wrapped email lines", async () => {
+    const offer = "Full refund through January 12, 2027";
+    const condition = `${offer}\nonly for bookings made before December 1.`;
+    const cutoff = "refund after April 1, 2027.";
+    const exclusion = `No\n${cutoff}`;
+    const expiry = "Your credit expires in May";
+    const message = await createMessage(
+      "email-line-wrap",
+      "refund-terms",
+      "2026-10-11T08:00:00.000Z",
+      `${expiry}\r\n\r\n${condition}\n${exclusion}`,
+    );
+    output(message.sourceId, []);
+    ai.emailFacts = [offer, cutoff, condition, exclusion, expiry].map(
+      (excerpt) => ({ sourceRef: message.sourceId, excerpt }),
+    );
+    await extractGraph(message.params);
+    const facts = await database
+      .select({ statement: schema.claims.statement })
+      .from(schema.claims)
+      .where(eq(schema.claims.sourceId, message.sourceId));
+    expect(facts.map((fact) => fact.statement).sort()).toEqual(
+      [condition, exclusion, expiry].sort(),
+    );
+  });
+
+  it("returns cited booking and refund terms without creating a task, even on replay", async () => {
+    const userId = "email-registration";
+    const title = "Your event registration";
+    const externalId = `${userId}/${title}`;
+    const booking =
+      "Your registration for the event in Porto runs July 12–25, 2027.";
+    const refund =
+      "Full refund through January 12, 2027. From January 13, 2027, the refund is 50%.";
+    const quoted = "Please book a return journey by Friday.";
+    const content = `${booking} ${refund}\nNo refund after April. Cost is $15.50.\nOn Friday Lena wrote:\n${quoted}`;
+    const partitionKey = contextPartitionKeySchema.parse("inbox:personal");
+    const otherPartition = contextPartitionKeySchema.parse("project:private");
+    await database.insert(schema.users).values({ id: userId });
+    await database
+      .insert(schema.partitionMigrationState)
+      .values({ userId, state: "migrating" });
+    await database.insert(schema.memoryPartitions).values([
+      { userId, partitionKey },
+      { userId, partitionKey: otherPartition },
+    ]);
+    const message = await createMessage(
+      userId,
+      title,
+      "2026-10-11T08:00:00.000Z",
+      content,
+      false,
+      partitionKey,
+    );
+    output(message.sourceId, []);
+    ai.emailFacts = [
+      ...[
+        booking,
+        refund,
+        booking,
+        quoted,
+        "Full refund through July 12, 2027.",
+        "refund after April.",
+        "Cost is $15",
+      ].map((excerpt) => ({ sourceRef: externalId, excerpt })),
+      {
+        sourceRef: "another-email",
+        excerpt: "Full refund through January 12, 2027.",
+      },
+    ];
+    const ingest = (): Promise<void> =>
+      extractDocumentGraph({
+        db: database,
+        userId,
+        sourceId: message.sourceId,
+        externalId,
+        title,
+        content,
+        timestamp: new Date("2026-12-01T10:00:00.000Z"),
+        logLabel: title,
+        emailContent: true,
+      });
+    setSkipJobEnqueue(false);
+    await ingest();
+    await ingest();
+    expect(enqueue).toHaveBeenCalledWith(
+      "identity-reeval",
+      expect.objectContaining({ nodeId: message.params.linkedNodeId }),
+      expect.anything(),
+    );
+    expect(enqueue).not.toHaveBeenCalledWith(
+      "profile-synthesis",
+      expect.objectContaining({ nodeId: message.params.linkedNodeId }),
+      expect.anything(),
+    );
+    expect(ai.prompt).toContain("emailFacts");
+    const recent = await queryRecentChanges({
+      userId,
+      partitionKey,
+      since: new Date(0).toISOString(),
+      until: new Date(Date.now() + 60_000).toISOString(),
+      limit: 10,
+    });
+    expect(recent.nodes.some((node) => node.nodeType === "Task")).toBe(false);
+    const facts = recent.claims.filter(
+      (claim) => claim.predicate === "HAS_ATTRIBUTE",
+    );
+    expect(facts.map((claim) => claim.statement).sort()).toEqual(
+      [booking, refund].sort(),
+    );
+    expect(
+      facts.every((claim) => claim.assertedByKind === "document_author"),
+    ).toBe(true);
+    expect(facts.map((claim) => claim.statedAt)).toEqual([
+      message.params.statedAt,
+      message.params.statedAt,
+    ]);
+    const ids = facts.map((claim) => claim.id);
+    expect(
+      (await resolveCitations(database, userId, ids, otherPartition)).every(
+        (citation) =>
+          !citation.available && !citation.title && !citation.source,
+      ),
+    ).toBe(true);
+    const citations = await resolveCitations(
+      database,
+      userId,
+      ids,
+      partitionKey,
+    );
+    expect(citations).toMatchObject(
+      facts.map((claim) => ({
+        available: true,
+        kind: "claim",
+        title: claim.statement,
+        subjectNodeId: message.params.linkedNodeId,
+        source: { id: message.sourceId, title },
+      })),
+    );
+    await withSourceWriteFence(
+      database,
+      {
+        userId,
+        partitionKey,
+        sources: [{ sourceId: message.sourceId }],
+        beforeSourceLocks: (tx) =>
+          lockSourceEmailRequestThread(tx, userId, message.sourceId),
+      },
+      (tx) => invalidateSourceExtractionRevision(tx, userId, message.sourceId),
+    );
+    expect(
+      (await resolveCitations(database, userId, ids, partitionKey)).some(
+        (row) => row.available,
+      ),
+    ).toBe(false);
   });
 
   it("deduplicates a same-message retry when the model expands its evidence span", async () => {

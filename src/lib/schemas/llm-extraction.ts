@@ -10,6 +10,14 @@ import {
   RelationshipPredicateEnum,
 } from "~/types/graph";
 
+// Some structured-output providers reject JSON Schema's date-time format.
+// Check the same UTC syntax when parsing the response in Memory.
+const utcTimestamp = z.iso.datetime();
+const llmTimestamp = z
+  .string()
+  .refine((value) => utcTimestamp.safeParse(value).success)
+  .describe("ISO 8601 UTC timestamp, for example 2027-01-12T10:00:00Z");
+
 const llmEmailRequestEvidenceSchema = z.object({
   kind: z.enum(["direct_request", "user_promise"]),
   supportingSourceRefs: z.array(z.string().min(1)).min(1).max(100),
@@ -44,9 +52,9 @@ const llmRelationshipClaimSchema = z.object({
     "who asserted this claim (see CRITICAL EXTRACTION RULES)",
   ),
   assertedBySpeakerLabel: z.string().nullish(),
-  statedAt: z.string().datetime().nullish(),
-  validFrom: z.string().datetime().nullish(),
-  validTo: z.string().datetime().nullish(),
+  statedAt: llmTimestamp.nullish(),
+  validFrom: llmTimestamp.nullish(),
+  validTo: llmTimestamp.nullish(),
 });
 
 const llmAttributeClaimSchema = z.object({
@@ -62,9 +70,9 @@ const llmAttributeClaimSchema = z.object({
     "who asserted this claim (see CRITICAL EXTRACTION RULES)",
   ),
   assertedBySpeakerLabel: z.string().nullish(),
-  statedAt: z.string().datetime().nullish(),
-  validFrom: z.string().datetime().nullish(),
-  validTo: z.string().datetime().nullish(),
+  statedAt: llmTimestamp.nullish(),
+  validFrom: llmTimestamp.nullish(),
+  validTo: llmTimestamp.nullish(),
   /** Present only on HAS_TASK_STATUS for an actionable email request. */
   emailRequestEvidence: llmEmailRequestEvidenceSchema.nullish(),
 });
@@ -103,7 +111,7 @@ const llmMetricStandaloneObservationSchema = z.object({
   metric: createLlmMetricDefinitionSchema(),
   value: z.number(),
   note: z.string().nullish(),
-  occurredAt: z.string().datetime(),
+  occurredAt: llmTimestamp,
 });
 
 const llmMetricEventSchema = z.object({
@@ -111,7 +119,7 @@ const llmMetricEventSchema = z.object({
     .string()
     .describe("stable event key unique within this extraction"),
   label: z.string().min(1).max(200),
-  occurredAt: z.string().datetime(),
+  occurredAt: llmTimestamp,
   eventNodeId: z
     .string()
     .min(1)
@@ -141,6 +149,12 @@ export const llmExtractionSchema = z.object({
   nodes: z.array(llmNodeSchema).nullish(),
   relationshipClaims: z.array(llmRelationshipClaimSchema).nullish(),
   attributeClaims: z.array(llmAttributeClaimSchema).nullish(),
+  emailFacts: z
+    .array(z.object({ sourceRef: z.string(), excerpt: z.string() }))
+    .nullish()
+    .describe(
+      "Exact passages from direct incoming email only. Otherwise null.",
+    ),
   aliases: z.array(llmAliasSchema).nullish(),
   metrics: llmMetricsSchema.nullish(),
 });

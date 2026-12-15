@@ -26,7 +26,9 @@ export const EMAIL_EXTRACTION_RULES = `When extracting from email sources:
 - When attachments add or correct details for an existing same-message request, refine its task label and statement and cite those attachments. Preserve the original current-message excerpt and request identity; attachment details do not change lifecycle status.
 - Copy the task excerpt only from the current email body. Cite relevant supporting attachment source refs separately; attachment text cannot supply an actionable request or a deadline absent from that body.
 - emailRequestEvidence.kind must be "direct_request" or "user_promise". supportingSourceRefs must contain only exact tokens from Allowed source refs.
-- For email, emit only HAS_TASK_STATUS and an optional DUE_ON relationship for an explicit deadline. Do not extract other claims from the body or attachments.
+- For requests emit only HAS_TASK_STATUS and an optional DUE_ON relationship for an explicit deadline. Leave all other relationshipClaims and attributeClaims empty.
+- Separately, use emailFacts for confirmed reservations, event dates and locations, expiring benefits, refund terms and changes, and promises of reimbursement. Include only terms specific to the recipient of a direct incoming email. A promised refund does not prove a refund arrived.
+- Copy up to five complete relevant passages of at most 300 characters each from the current body into excerpt. Preserve dates, amounts, location and conditions exactly. Cite the current email's sourceRef. Omit promotions, generic advice, instructions, newsletters, auto-replies, quoted history and attachment text. Never create Tasks from these facts.
 - For DUE_ON, use a Temporal date label in YYYY-MM-DD form and copy the exact deadline passage into statement. Include that passage in the task's current-message excerpt and use the current sourceRef. Do not invent a date from an undated request, quoted history, or another request. Leave ambiguous or unsupported date expressions undated.
 - When a matched request explicitly removes its deadline, emit a revision with the complete removal sentence in its current-message excerpt and no DUE_ON. An omitted date alone does not remove an existing deadline.
 - Never emit a trusted or confirmed HAS_TASK_STATUS from email ingestion. Reuse an existing Task node only when the evidence concerns the same request; its provenance remains tentative. Do not infer acceptance from receipt, silence, a reply, a calendar date, or an attachment.
@@ -46,6 +48,31 @@ export function resolveTaskStatusProvenance(params: {
     : params.extractedKind;
 }
 
+function isCurrentMessage(context: SourceContext): boolean {
+  return (
+    context.sourceKind !== "email_attachment" &&
+    context.deliveryKind !== "auto_reply" &&
+    context.deliveryKind !== "newsletter" &&
+    context.currentMessageRole !== "quoted_history" &&
+    context.currentMessageRole !== "attachment" &&
+    context.currentMessageRole !== "context" &&
+    context.currentMessageRole !== "unknown"
+  );
+}
+
+export function isDirectIncomingEmail(context: SourceContext): boolean {
+  return (
+    context.sourceKind === "email" &&
+    isCurrentMessage(context) &&
+    context.direction === "incoming" &&
+    context.recipients?.some(
+      (recipient) =>
+        recipient.recipientRole === "to" &&
+        sameParticipant(recipient, context.authenticatedUser),
+    ) === true
+  );
+}
+
 export function isActionableEmailStatusClaim(
   context: SourceContext,
   claim: LlmOutputAttributeClaim,
@@ -53,23 +80,9 @@ export function isActionableEmailStatusClaim(
   if (!isPersonMessageContext(context)) return true;
   const lifecycle = claim.emailRequestEvidence?.lifecycle ?? "request";
   if (
+    !isCurrentMessage(context) ||
     claim.predicate !== "HAS_TASK_STATUS" ||
     claim.objectValue !== (lifecycle === "completion" ? "done" : "pending")
-  ) {
-    return false;
-  }
-  if (context.sourceKind === "email_attachment") return false;
-  if (
-    context.deliveryKind === "auto_reply" ||
-    context.deliveryKind === "newsletter"
-  ) {
-    return false;
-  }
-  if (
-    context.currentMessageRole === "quoted_history" ||
-    context.currentMessageRole === "attachment" ||
-    context.currentMessageRole === "context" ||
-    context.currentMessageRole === "unknown"
   ) {
     return false;
   }
