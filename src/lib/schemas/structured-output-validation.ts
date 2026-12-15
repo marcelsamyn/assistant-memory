@@ -33,7 +33,10 @@ export function collectForbiddenProviderKeywords(
   if (value === null || typeof value !== "object") return [];
 
   return Object.entries(value).flatMap(([key, child]) => [
-    ...(FORBIDDEN_PROVIDER_KEYWORDS.has(key) ? [`${path}.${key}`] : []),
+    ...(FORBIDDEN_PROVIDER_KEYWORDS.has(key) ||
+    (key === "format" && child === "date-time")
+      ? [`${path}.${key}`]
+      : []),
     ...collectForbiddenProviderKeywords(child, `${path}.${key}`),
   ]);
 }

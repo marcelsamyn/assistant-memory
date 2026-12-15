@@ -6,12 +6,48 @@ import { validateStructuredOutputJsonSchema } from "~/lib/schemas/structured-out
 describe("structured output JSON schemas", () => {
   it("emits provider-compatible JSON Schema for graph extraction", () => {
     const responseFormat = zodResponseFormat(llmExtractionSchema, "subgraph");
+    expect(JSON.stringify(responseFormat.json_schema.schema)).not.toContain(
+      '"format":"date-time"',
+    );
     expect(() =>
       validateStructuredOutputJsonSchema({
         name: "subgraph",
         schema: responseFormat.json_schema.schema,
       }),
     ).not.toThrow();
+  });
+
+  it("catches unsupported date-time formats inside nested alternatives", () => {
+    expect(() =>
+      validateStructuredOutputJsonSchema({
+        name: "subgraph",
+        schema: { anyOf: [{ type: "string", format: "date-time" }] },
+      }),
+    ).toThrow("$.anyOf[0].format");
+  });
+
+  it("validates timestamps in the SDK parser even with a plain string on the wire", () => {
+    const format = zodResponseFormat(llmExtractionSchema, "subgraph");
+    const parse = (occurredAt: string) =>
+      format.$parseRaw(
+        JSON.stringify({
+          metrics: {
+            events: [
+              { eventKey: "a", label: "Visit", occurredAt, observations: [] },
+            ],
+          },
+        }),
+      );
+    expect(parse("2027-01-12T10:00:00Z").metrics?.events?.[0]?.occurredAt).toBe(
+      "2027-01-12T10:00:00Z",
+    );
+    for (const invalid of [
+      "2027-02-31T12:00:00Z",
+      "2027-01-12T10:00:00+02:00",
+      "Tuesday",
+    ]) {
+      expect(() => parse(invalid)).toThrow();
+    }
   });
 });
 

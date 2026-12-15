@@ -22,12 +22,14 @@ import {
   enrichEmailAttachmentEvidence,
 } from "./email-attachment-evidence";
 import { hasEmailDeadlineEvidence } from "./email-deadline-evidence";
+import { insertEmailFacts } from "./email-facts";
 import {
   buildCommitmentRequestEvidence,
   EMAIL_EXTRACTION_RULES,
   formatTrustedSourceContext,
   isActionableEmailStatusClaim,
   isAllowedEmailExtractionNode,
+  isDirectIncomingEmail,
   isEmailContext,
   isPersonMessageContext,
   readSourceContext,
@@ -443,7 +445,8 @@ ${
     ? `- Incoming current message to the authenticated user's To address: "Kun je het herziene document bekijken en antwoorden?" → create Task "Review and reply to the revised document", HAS_TASK_STATUS "pending", assertionKind "assistant_inferred", emailRequestEvidence.kind "direct_request".
 - Outgoing current message written by the authenticated user: "Ik stuur de cijfers morgen." → create Task "Send the figures", HAS_TASK_STATUS "pending", assertionKind "assistant_inferred", emailRequestEvidence.kind "user_promise".
 - A message where the authenticated user appears only in CC and the current text assigns work to another named recipient → do not create a Task for the authenticated user.
-- Newsletter advice, an auto-reply, or a completed request present only in quoted history → do not create a Task.`
+- Incoming reservation: "Your stay in Rome is confirmed for April 3–6, 2027. Free cancellation until March 25, 2027." → two exact emailFacts excerpts with the current sourceRef, no Task.
+- Newsletter advice, an auto-reply, or a completed request present only in quoted history → no Task or emailFacts.`
     : sourceType === "document"
       ? `- "The Eiffel Tower is located in Paris." → (Eiffel Tower, LOCATED_IN, Paris), assertionKind "document_author".
 - "Maya is VP of Product at Orchard Labs, which she co-founded in 2019." → (Maya Lindqvist, WORKS_AT, Orchard Labs) and (Maya Lindqvist, FOUNDED, Orchard Labs). Do NOT create a node for "2019"; put the year in the claim statement.
@@ -540,7 +543,7 @@ ${relationshipPredicateGuide}
 
 ${
   emailContext !== null
-    ? `For email, extract only facts needed to represent an actionable direct request or explicit user promise. Keep the task tentative and cite the exact supporting source.`
+    ? `Keep requests and promises tentative. Put applicable terms and reservations in emailFacts even when there is no request. Cite the exact supporting source.`
     : sourceType === "document"
       ? `For documents, exhaustively extract every concrete fact, claim, person, organization, place, concept, decision, and recommendation the text asserts. Do not summarize. Accuracy still matters — only extract what the text actually says — but completeness is the goal.`
       : `Focus on extracting the most significant and meaningful information that the USER provided. Quality and accuracy are more important than quantity.`
@@ -822,6 +825,29 @@ ${content}
         emailContext,
         emailResolutions,
       );
+      if (
+        sourceType === "document" &&
+        emailContext &&
+        isDirectIncomingEmail(emailContext)
+      ) {
+        const facts = await insertEmailFacts(tx, {
+          userId,
+          sourceId,
+          linkedNodeId,
+          partitionKey,
+          scope: parentSourceScope,
+          statedAt: emailContext.authoredAt
+            ? new Date(emailContext.authoredAt)
+            : statedAt,
+          content,
+          excerpts: (parsedLlmOutput.emailFacts ?? [])
+            .filter(
+              (fact) => sourceRefMap.get(fact.sourceRef)?.sourceId === sourceId,
+            )
+            .map((fact) => fact.excerpt),
+        });
+        inserted.push(...facts);
+      }
       const synthesized = await _synthesizeMissingTaskStatuses(
         tx,
         userId,
@@ -853,7 +879,7 @@ ${content}
       ? [...insertedClaimRecords, ...synthesizedStatusRecords]
       : insertedClaimRecords;
 
-  // Email evidence authorizes only the filtered request graph above.
+  // Mail can support tentative tasks and quoted facts about its own document.
   // Neither aliases nor measurements may change existing personal memory.
   if (emailContext === null) {
     await withSourceWriteFence(
@@ -968,11 +994,13 @@ ${content}
   // gate it on whether the durable profile could actually have moved: only
   // attribute-predicate claim changes feed the synthesis prompt. Relationship
   // changes still trigger identity-reeval (cheap, SQL/pgvector only).
+  // An email Document keeps its source summary. Its quoted terms are not
+  // profile evidence.
   const attributeAffectedSubjectNodeIds =
     _collectAttributeAffectedSubjectNodeIds(
       allInsertedClaimRecords,
       deletedClaimRecords,
-    );
+    ).filter((id) => !isEmailContext(emailContext) || id !== linkedNodeId);
   if (
     affectedSubjectNodeIds.length > 0 ||
     attributeAffectedSubjectNodeIds.length > 0

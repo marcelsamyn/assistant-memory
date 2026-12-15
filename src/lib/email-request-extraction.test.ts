@@ -4,6 +4,7 @@ import {
   formatTrustedSourceContext,
   isActionableEmailStatusClaim,
   isAllowedEmailExtractionNode,
+  isDirectIncomingEmail,
   sameParticipant,
   resolveTaskStatusProvenance,
 } from "./email-request-extraction";
@@ -77,6 +78,23 @@ function makeStatusClaim(
 }
 
 describe("email request extraction", () => {
+  it("accepts direct confirmations and excludes indirect or automated mail from facts", () => {
+    expect(
+      isDirectIncomingEmail(makeContext({ deliveryKind: "unknown" })),
+    ).toBe(true);
+    for (const change of [
+      { direction: "outgoing" },
+      { deliveryKind: "auto_reply" },
+      { deliveryKind: "newsletter" },
+      { sourceKind: "email_attachment" },
+      { currentMessageRole: "quoted_history" },
+      { recipients: [{ email: "marcel@example.com", recipientRole: "cc" }] },
+      { recipients: [{ email: "another@example.com", recipientRole: "to" }] },
+    ] satisfies Partial<SourceContext>[]) {
+      expect(isDirectIncomingEmail(makeContext(change))).toBe(false);
+    }
+  });
+
   it("constructs trusted context for an AE1 Dutch direct request and keeps parsed provenance tentative", () => {
     const context = makeContext({
       sourceReferences: [
